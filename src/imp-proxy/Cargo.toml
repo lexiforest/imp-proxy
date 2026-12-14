@@ -1,0 +1,12 @@
+[package]
+name = "imp-proxy"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+imp-tcp = { path = "../imp-tcp", features = ["serde"] }
+fast-socks5 = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "signal", "sync"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,28 @@
+{
+  "listen": "127.0.0.1:1080",
+  "tun": "imp0",
+  "source": "192.0.2.2",
+  "mtu": 1500,
+  "max_connections": 1024,
+  "profiles": {
+    "default": {},
+    "low-memory": { "recv_buffer": 16384, "send_buffer": 16384, "initial_window_cap": 8192 },
+    "small-segments": { "mss_cap": 1200, "sack": true, "window_scaling": true },
+    "conservative": {
+      "dscp": 0,
+      "dont_fragment": true,
+      "ip_id": "zero",
+      "window_scale": null,
+      "timestamp_tick_ms": 10,
+      "option_order": [2, 3, 4, 8],
+      "option_padding": "zero",
+      "initial_cwnd_segments": 2,
+      "initial_rto_ms": 1500,
+      "max_retransmissions": 3
+    },
+    "interactive": { "congestion": "reno", "ack_delay_ms": 0, "keepalive_ms": 30000 }
+  },
+  "users": {
+    "example": { "password_env": "IMP_PASSWORD", "profile": "default" }
+  }
+}
