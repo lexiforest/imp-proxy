@@ -147,14 +147,14 @@ impl Engine {
 }
 
 pub(super) struct Worker {
+    pub name: String,
     state: Arc<Mutex<Engine>>,
     notify: UnixStream,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Worker {
-    pub fn start(file: File, source: Ipv4Addr, mtu: u16, limit: usize) -> io::Result<Self> {
-        let mut link = Link::new(file, mtu.into());
+    pub fn start(mut link: Link, name: String, source: Ipv4Addr, limit: usize) -> io::Result<Self> {
         let mut config = Config::new(HardwareAddress::Ip);
         let mut seed = [0; 8];
         File::open("/dev/urandom")?.read_exact(&mut seed)?;
@@ -197,6 +197,7 @@ impl Worker {
                 }
             })?;
         Ok(Self {
+            name,
             state,
             notify,
             thread: Some(thread),
@@ -244,15 +245,18 @@ fn run(state: &Mutex<Engine>, mut link: Link, mut read: UnixStream) -> io::Resul
         let timeout = {
             let mut engine = state.lock().unwrap();
             let e = &mut *engine;
-            if e.stopped {
-                return Ok(());
-            }
             let now = Instant::now();
             let tick = Tick::from_micros(now.duration_since(start).as_micros() as i64);
-            link.remaining = 64;
+            // The last stream can queue data and FIN immediately before the
+            // stack drops. Give egress one final nonblocking poll without
+            // accepting new traffic or waiting for acknowledgments.
+            link.remaining = if e.stopped { 0 } else { 64 };
             link.flush()?;
             e.iface.poll(tick, &mut link, &mut e.sockets);
             link.flush()?;
+            if e.stopped {
+                return Ok(());
+            }
             let mut deadline = e.dispatch(now, &mut wake);
             if !link.blocked()
                 && let Some(delay) = e.iface.poll_delay(tick, &e.sockets)

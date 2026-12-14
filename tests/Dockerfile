@@ -10,8 +10,12 @@ RUN mkdir -p src/imp-tcp/src src/imp-proxy/src && \
     cargo fetch --locked
 FROM deps
 COPY src src
+COPY examples examples
 COPY tests tests
 RUN cargo test --locked --workspace && \
+    cargo test --locked -p imp-tcp --example http_client && \
+    cargo build --locked --release -p imp-tcp --example http_client && \
     cargo build --locked --release -p imp-tcp --no-default-features && \
     cargo build --locked --release -p imp-proxy
+COPY proxy.macos.example.json ./
 CMD ["sh", "tests/linux.sh"]

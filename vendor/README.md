@@ -20,7 +20,12 @@ Upstream records commit `cbfe05f835cfc75bf781addc1c0eb2e1a0df1ea3` in
   `TcpTxPolicy` on outgoing representations. The wire module re-exports
   this type. Local literals and test fixtures initialize the new field.
   SYNs use the configured option order, and the serializer fills any
-  trailing alignment bytes before checksumming.
+  trailing alignment bytes before checksumming. Optional NOP prefixes
+  reproduce the measured window scale and timestamp layout.
+- Active opens optionally use a per-connection timestamp offset. Classic
+  IPv4 ECN carries ECE, CWR and IP marks through the interface and TCP
+  socket. Reno and CUBIC handle congestion feedback without requiring loss.
+  Both features default to off.
 - [Interface dispatch](smoltcp/src/iface/interface/mod.rs) applies DSCP,
   DF and the per-interface ID counter. The IPv4 counter is available
   when the local fragmenter is disabled.

@@ -7,6 +7,7 @@ impl InterfaceInner {
         &mut self,
         sockets: &mut SocketSet,
         handled_by_raw_socket: bool,
+        ip_ecn: u8,
         ip_repr: IpRepr,
         ip_payload: &'frame [u8],
     ) -> Option<Packet<'frame>> {
@@ -22,12 +23,14 @@ impl InterfaceInner {
         }
 
         let tcp_packet = check!(TcpPacket::new_checked(ip_payload));
-        let tcp_repr = check!(TcpRepr::parse(
+        let mut tcp_repr = check!(TcpRepr::parse(
             &tcp_packet,
             &src_addr,
             &dst_addr,
             &self.caps.checksum
         ));
+
+        tcp_repr.ip_ecn = ip_ecn;
 
         for tcp_socket in sockets
             .items_mut()

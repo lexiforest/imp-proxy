@@ -1,7 +1,9 @@
-//! Outbound IPv4 TCP over a Linux TUN interface. One worker owns packet I/O
+//! Outbound IPv4 TCP over Linux TUN or macOS utun. One worker owns packet I/O
 //! per stack. Streams access the TCP buffers directly, without a relay process.
 mod device;
 mod ffi;
+#[cfg(all(test, target_os = "macos"))]
+mod native_syn;
 mod reactor;
 #[cfg(feature = "tokio")]
 mod runtime;
@@ -10,7 +12,6 @@ use reactor::{Engine, Worker};
 use smoltcp::socket::tcp::{self, State};
 use smoltcp::time::Duration as TcpDuration;
 use smoltcp::wire::{TcpTimestampGenerator, TcpTxPolicy};
-use std::fs::File;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::num::NonZeroU16;
@@ -52,6 +53,8 @@ pub enum OptionPadding {
     #[default]
     Zero,
     Nop,
+    /// Prefix window scale with one NOP and timestamps with two.
+    Aligned,
 }
 
 fn timestamp<const MS: u128>() -> u32 {
@@ -99,6 +102,8 @@ pub struct Options {
     pub max_retransmissions: Option<u8>,
     pub nodelay: bool,
     pub timestamps: bool,
+    pub randomize_timestamp: bool,
+    pub ecn: bool,
     /// Maximum advertised MSS in bytes. The interface MTU still applies.
     pub mss_cap: Option<NonZeroU16>,
     /// Cap the unscaled SYN receive window only, in bytes.
@@ -130,6 +135,8 @@ impl Default for Options {
             max_retransmissions: None,
             nodelay: true,
             timestamps: true,
+            randomize_timestamp: false,
+            ecn: false,
             mss_cap: None,
             initial_window_cap: None,
             sack: true,
@@ -140,6 +147,18 @@ impl Default for Options {
 }
 
 impl Options {
+    /// IPv4 handshake observed on macOS 27 over utun. MSS follows the link MTU.
+    pub fn macos() -> Self {
+        Self {
+            window_scale: Some(6),
+            option_order: [2, 3, 8, 4],
+            option_padding: OptionPadding::Aligned,
+            randomize_timestamp: true,
+            ecn: true,
+            ..Self::default()
+        }
+    }
+
     fn tx_policy(&self) -> Option<TcpTxPolicy> {
         TcpTxPolicy::new(
             self.dscp,
@@ -148,6 +167,10 @@ impl Options {
             self.option_order,
             self.option_padding == OptionPadding::Nop,
         )
+        .map(|policy| match self.option_padding {
+            OptionPadding::Aligned => policy.with_alignment(),
+            _ => policy,
+        })
     }
 
     pub fn validate(&self) -> io::Result<()> {
@@ -216,6 +239,8 @@ impl Options {
                 initial_window_cap: self.initial_window_cap,
                 sack: self.sack,
                 window_scaling: self.window_scaling,
+                randomize_timestamp: self.randomize_timestamp && self.timestamps,
+                ecn: self.ecn,
             },
         );
         socket.set_congestion_control(match self.congestion {
@@ -241,17 +266,43 @@ impl Options {
 pub struct Stack(Arc<Worker>);
 
 impl Stack {
-    /// Attach to a preconfigured IFF_TUN | IFF_NO_PI device. The source
-    /// belongs to this stack, and should be routed to the TUN by Linux.
+    /// Attach to Linux IFF_TUN | IFF_NO_PI or create a new macOS utun.
+    /// On macOS the default host endpoint is 192.0.2.1.
     pub fn open(tun: &str, source: Ipv4Addr, mtu: u16, limit: usize) -> io::Result<Self> {
-        Self::from_file(device::open(tun)?, source, mtu, limit)
+        Self::open_with_host(tun, source, mtu, limit, None)
     }
 
-    fn from_file(file: File, source: Ipv4Addr, mtu: u16, limit: usize) -> io::Result<Self> {
+    /// Check device settings without opening a socket or changing the host.
+    pub fn validate_config(
+        tun: &str,
+        source: Ipv4Addr,
+        mtu: u16,
+        limit: usize,
+        host: Option<Ipv4Addr>,
+    ) -> io::Result<()> {
         if !valid_unicast(source) || !(576..=9000).contains(&mtu) || !(1..=32768).contains(&limit) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        Worker::start(file, source, mtu, limit).map(|worker| Self(Arc::new(worker)))
+        device::validate(tun, source, host)
+    }
+
+    /// Override the macOS host endpoint. On Linux configure the TUN externally
+    /// and pass None. In both cases source belongs to the userspace stack.
+    pub fn open_with_host(
+        tun: &str,
+        source: Ipv4Addr,
+        mtu: u16,
+        limit: usize,
+        host: Option<Ipv4Addr>,
+    ) -> io::Result<Self> {
+        Self::validate_config(tun, source, mtu, limit, host)?;
+        let (link, name) = device::open(tun, source, host, mtu)?;
+        Worker::start(link, name, source, limit).map(|worker| Self(Arc::new(worker)))
+    }
+
+    /// Actual interface name, including the kernel-selected unit for macOS utun.
+    pub fn interface_name(&self) -> &str {
+        &self.0.name
     }
 
     /// Begin a nonblocking active open. Dropping the stream cancels an
@@ -397,19 +448,61 @@ mod tests {
     use std::time::Duration;
 
     fn pair(limit: usize) -> (Stack, UnixDatagram) {
+        pair_with_mtu(limit, 1500)
+    }
+
+    fn pair_with_mtu(limit: usize, mtu: usize) -> (Stack, UnixDatagram) {
         let (user, peer) = UnixDatagram::pair().unwrap();
         user.set_nonblocking(true).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let stack = Stack::from_file(
-            File::from(OwnedFd::from(user)),
-            Ipv4Addr::new(192, 0, 2, 1),
-            1500,
-            limit,
-        )
-        .unwrap();
+        let link = device::Link::new(OwnedFd::from(user).into(), mtu, &[]);
+        let stack = Stack(Arc::new(
+            Worker::start(link, "test".into(), Ipv4Addr::new(192, 0, 2, 1), limit).unwrap(),
+        ));
         (stack, peer)
     }
     const REMOTE: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 2), 443);
+
+    // Shared by the live native capture and the offline stack regression test.
+    pub(crate) fn check_macos_syn(packet: &[u8], mtu: u16, retry: bool) -> u32 {
+        let ip = Ipv4Packet::new_checked(packet).unwrap();
+        assert_eq!(ip.total_len(), 64);
+        assert_eq!(ip.hop_limit(), 64);
+        assert_eq!((ip.dscp(), ip.ecn(), ip.ident()), (0, 0, 0));
+        assert!(ip.dont_frag());
+        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        assert_eq!(ip.payload()[13], if retry { 0x02 } else { 0xc2 });
+        assert_eq!(tcp.window_len(), u16::MAX);
+        let [hi, lo] = (mtu - 40).to_be_bytes();
+        let options = tcp.options();
+        assert_eq!(&options[..12], &[2, 4, hi, lo, 1, 3, 3, 6, 1, 1, 8, 10]);
+        assert_eq!(&options[16..], &[0, 0, 0, 0, 4, 2, 0, 0]);
+        u32::from_be_bytes(options[12..16].try_into().unwrap())
+    }
+
+    #[test]
+    fn macos_syn_and_first_retry_match_native_utun() {
+        for mtu in [1500, 1280] {
+            let (stack, peer) = pair_with_mtu(1, mtu.into());
+            let stream = stack.start_connect(REMOTE, Options::macos()).unwrap();
+            let receive = |retry| {
+                let mut buf = [0; 1500];
+                let len = peer.recv(&mut buf).unwrap();
+                let ip = Ipv4Packet::new_checked(&buf[..len]).unwrap();
+                assert!(ip.verify_checksum());
+                let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+                assert_eq!(tcp.src_port(), stream.local.port());
+                assert!(tcp.verify_checksum(&ip.src_addr().into(), &ip.dst_addr().into()));
+                (tcp.seq_number(), check_macos_syn(&buf[..len], mtu, retry))
+            };
+            let start = Instant::now();
+            let (seq, ts) = receive(false);
+            let (retry_seq, retry_ts) = receive(true);
+            assert_eq!(retry_seq, seq);
+            let ticks = u128::from(retry_ts.wrapping_sub(ts));
+            assert!((990..=start.elapsed().as_millis() + 1).contains(&ticks));
+        }
+    }
 
     #[test]
     fn concurrent_syns_use_their_own_options() {

@@ -170,6 +170,9 @@ pub fn tcp_not_accepted() {
         window_scale: None,
         max_seg_size: None,
         sack_permitted: false,
+        ece: false,
+        cwr: false,
+        ip_ecn: 0,
         tx_policy: crate::wire::TcpTxPolicy::DEFAULT,
         sack_ranges: [None, None, None],
         timestamp: None,
@@ -189,6 +192,7 @@ pub fn tcp_not_accepted() {
         iface.inner.process_tcp(
             &mut sockets,
             false,
+            0,
             IpRepr::Ipv6(Ipv6Repr {
                 src_addr: Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2),
                 dst_addr: Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
@@ -216,6 +220,9 @@ pub fn tcp_not_accepted() {
                 window_scale: None,
                 max_seg_size: None,
                 sack_permitted: false,
+                ece: false,
+                cwr: false,
+                ip_ecn: 0,
                 tx_policy: crate::wire::TcpTxPolicy::DEFAULT,
                 sack_ranges: [None, None, None],
                 timestamp: None,
@@ -235,6 +242,7 @@ pub fn tcp_not_accepted() {
         iface.inner.process_tcp(
             &mut sockets,
             false,
+            0,
             IpRepr::Ipv6(Ipv6Repr {
                 src_addr: Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2),
                 dst_addr: Ipv6Address::UNSPECIFIED,
@@ -272,6 +280,9 @@ pub fn tcp_listen_drops_unspecified_src() {
         window_scale: None,
         max_seg_size: Some(1460),
         sack_permitted: false,
+        ece: false,
+        cwr: false,
+        ip_ecn: 0,
         tx_policy: crate::wire::TcpTxPolicy::DEFAULT,
         sack_ranges: [None, None, None],
         timestamp: None,
@@ -289,6 +300,7 @@ pub fn tcp_listen_drops_unspecified_src() {
     let reply = iface.inner.process_tcp(
         &mut sockets,
         false,
+        0,
         IpRepr::Ipv4(Ipv4Repr {
             src_addr: Ipv4Address::UNSPECIFIED,
             dst_addr: Ipv4Address::new(127, 0, 0, 1),

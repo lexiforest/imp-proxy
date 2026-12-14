@@ -24,7 +24,9 @@ static void http_keep_alive(ImpStack *stack, int profile) {
     h.sack = 0;
     h.window_scaling = 0;
     int rc;
-    if (profile) {
+    if (profile == 2) {
+        rc = imp_connect_macos(stack, 0xc0000201, 8022, &s);
+    } else if (profile) {
         ImpProfile p = imp_default_profile();
         assert(p.window_scale == UINT8_MAX && p.max_retransmissions == UINT16_MAX);
         assert(p.dont_fragment && !p.ip_id && p.initial_rto_ms == 1000);
@@ -53,7 +55,7 @@ static void http_keep_alive(ImpStack *stack, int profile) {
     while ((rc = imp_connected(s)) == -EAGAIN) wait_for_io(s);
     assert(rc == 0);
     uint8_t req[] = "GET /0 HTTP/1.1\r\nHost: imp.test\r\n\r\n";
-    if (profile) req[5] = '1';
+    req[5] = '0' + profile;
     const uint8_t rsp[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
     for (int i = 0; i < 2; ++i) {
         assert(imp_send(s, req, sizeof(req) - 1) == sizeof(req) - 1);
@@ -78,6 +80,7 @@ int main(void) {
     assert(imp_stack_open("imp0", 0xc0000202, 1500, 8, &stack) == 0);
     http_keep_alive(stack, 0);
     http_keep_alive(stack, 1);
+    http_keep_alive(stack, 2);
     assert(imp_connect(stack, 0xc0000201, 0, opts, &s) == -EINVAL);
     opts.hop_limit = 0;
     assert(imp_connect(stack, 0xc0000201, 8020, opts, &s) == -EINVAL);

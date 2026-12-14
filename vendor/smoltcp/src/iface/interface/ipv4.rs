@@ -231,9 +231,13 @@ impl InterfaceInner {
             }
 
             #[cfg(feature = "socket-tcp")]
-            IpProtocol::Tcp => {
-                self.process_tcp(sockets, handled_by_raw_socket, ip_repr, ip_payload)
-            }
+            IpProtocol::Tcp => self.process_tcp(
+                sockets,
+                handled_by_raw_socket,
+                ipv4_packet.ecn(),
+                ip_repr,
+                ip_payload,
+            ),
 
             _ if handled_by_raw_socket => None,
 

@@ -83,6 +83,14 @@ impl Controller for Reno {
         }
     }
 
+    fn on_ecn(&mut self, now: Instant, in_flight: usize) {
+        let previous = self.cwnd;
+        self.on_loss(now, in_flight);
+        // No duplicate ACK inflation or fast recovery for a CE mark.
+        self.in_fast_recovery = false;
+        self.cwnd = self.ssthresh.min(previous);
+    }
+
     fn on_rto(&mut self, _now: Instant, in_flight: usize) {
         // RFC 5681: when the retransmission timer fires for a segment that has
         // already been retransmitted by the timer (no new data was ACKed since

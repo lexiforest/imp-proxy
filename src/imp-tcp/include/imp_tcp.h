@@ -76,7 +76,7 @@ typedef struct ImpProfile {
    */
   uint8_t option_order[4];
   /**
-   * 0 = zero, 1 = NOP.
+   * 0 = zero, 1 = NOP, 2 = aligned.
    */
   uint8_t option_padding;
   /**
@@ -101,7 +101,8 @@ struct ImpHandshakeOptions imp_default_handshake_options(void);
 struct ImpProfile imp_default_profile(void);
 
 /**
- * Open an existing Linux TUN. tun is a NUL-terminated interface name.
+ * Open a Linux TUN or create a macOS utun with host endpoint 192.0.2.1.
+ * tun is a NUL-terminated name. On macOS "utun" selects a free unit.
  * IPv4 addresses are integers in host byte order (e.g. 0x0a000002).
  */
 int imp_stack_open(const char *tun,
@@ -143,6 +144,14 @@ int imp_connect_profile(const struct ImpStack *stack,
                         uint16_t port,
                         struct ImpProfile profile,
                         struct ImpStream **out);
+
+/**
+ * Same as imp_connect with the measured macOS IPv4 handshake preset.
+ */
+int imp_connect_macos(const struct ImpStack *stack,
+                      uint32_t address,
+                      uint16_t port,
+                      struct ImpStream **out);
 
 /**
  * Return the local TCP port in host byte order.

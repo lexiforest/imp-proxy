@@ -108,7 +108,7 @@ pub struct ImpProfile {
     pub timestamp_tick_ms: u16,
     /// Permutation of TCP option kinds 2, 3, 4, 8.
     pub option_order: [u8; 4],
-    /// 0 = zero, 1 = NOP.
+    /// 0 = zero, 1 = NOP, 2 = aligned.
     pub option_padding: u8,
     /// 0 = controller default.
     pub initial_cwnd_segments: u8,
@@ -148,7 +148,6 @@ impl TryFrom<ImpProfile> for Options {
             h.window_scaling,
             p.dont_fragment,
             p.ip_id,
-            p.option_padding,
         ]
         .into_iter()
         .any(|v| v > 1)
@@ -184,11 +183,14 @@ impl TryFrom<ImpProfile> for Options {
             window_scale: (p.window_scale != u8::MAX).then_some(p.window_scale),
             timestamp_tick_ms: p.timestamp_tick_ms,
             option_order: p.option_order,
-            option_padding: if p.option_padding == 0 {
-                OptionPadding::Zero
-            } else {
-                OptionPadding::Nop
+            option_padding: match p.option_padding {
+                0 => OptionPadding::Zero,
+                1 => OptionPadding::Nop,
+                2 => OptionPadding::Aligned,
+                _ => return Err(io::ErrorKind::InvalidInput.into()),
             },
+            ecn: false,
+            randomize_timestamp: false,
             initial_cwnd_segments: (p.initial_cwnd_segments != 0)
                 .then_some(p.initial_cwnd_segments),
             initial_rto_ms: p.initial_rto_ms,
@@ -234,7 +236,8 @@ unsafe fn output<T>(out: *mut *mut T, make: impl FnOnce() -> io::Result<T>) -> c
     }
 }
 
-/// Open an existing Linux TUN. tun is a NUL-terminated interface name.
+/// Open a Linux TUN or create a macOS utun with host endpoint 192.0.2.1.
+/// tun is a NUL-terminated name. On macOS "utun" selects a free unit.
 /// IPv4 addresses are integers in host byte order (e.g. 0x0a000002).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn imp_stack_open(
@@ -314,11 +317,32 @@ pub unsafe extern "C" fn imp_connect_profile(
     profile: ImpProfile,
     out: *mut *mut ImpStream,
 ) -> c_int {
+    unsafe { connect_options(stack, address, port, Options::try_from(profile), out) }
+}
+
+/// Same as imp_connect with the measured macOS IPv4 handshake preset.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn imp_connect_macos(
+    stack: *const ImpStack,
+    address: u32,
+    port: u16,
+    out: *mut *mut ImpStream,
+) -> c_int {
+    unsafe { connect_options(stack, address, port, Ok(Options::macos()), out) }
+}
+
+unsafe fn connect_options(
+    stack: *const ImpStack,
+    address: u32,
+    port: u16,
+    options: io::Result<Options>,
+    out: *mut *mut ImpStream,
+) -> c_int {
     let Some(stack) = (unsafe { stack.as_ref() }) else {
         return -libc::EINVAL;
     };
     let make = || {
-        let options = Options::try_from(profile)?;
+        let options = options?;
         let (notify, tx) = UnixDatagram::pair()?;
         notify.set_nonblocking(true)?;
         tx.set_nonblocking(true)?;

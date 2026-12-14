@@ -4,15 +4,38 @@ use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::net::Ipv4Addr;
 
-#[cfg(target_os = "linux")]
-pub fn open(name: &str) -> io::Result<File> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
+#[cfg(target_os = "macos")]
+mod macos;
 
+pub fn validate(name: &str, source: Ipv4Addr, host: Option<Ipv4Addr>) -> io::Result<()> {
     if name.is_empty() || name.len() >= libc::IFNAMSIZ || name.contains(['\0', '%', '/']) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    #[cfg(target_os = "macos")]
+    macos::validate(name, source, host)?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = source;
+        if host.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tun_host only applies to macOS utun",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub use macos::open;
+
+#[cfg(target_os = "linux")]
+pub fn open(name: &str, _: Ipv4Addr, _: Option<Ipv4Addr>, mtu: u16) -> io::Result<(Link, String)> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
     let tun = File::options()
         .read(true)
         .write(true)
@@ -28,20 +51,21 @@ pub fn open(name: &str) -> io::Result<File> {
     if unsafe { libc::ioctl(tun.as_raw_fd(), libc::TUNSETIFF, &mut req) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(tun)
+    Ok((Link::new(tun, mtu.into(), &[]), name.to_owned()))
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn open(_: &str) -> io::Result<File> {
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn open(_: &str, _: Ipv4Addr, _: Option<Ipv4Addr>, _: u16) -> io::Result<(Link, String)> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "TUN requires Linux",
+        "TUN requires Linux or macOS",
     ))
 }
 
 pub struct Link {
     pub file: File,
     mtu: usize,
+    prefix: &'static [u8],
     input: Vec<u8>,
     output: Vec<u8>,
     pub remaining: usize,
@@ -49,12 +73,13 @@ pub struct Link {
 }
 
 impl Link {
-    pub fn new(file: File, mtu: usize) -> Self {
+    pub fn new(file: File, mtu: usize, prefix: &'static [u8]) -> Self {
         Self {
             file,
             mtu,
-            input: vec![0; 65535],
-            output: Vec::with_capacity(mtu),
+            prefix,
+            input: vec![0; 65535 + prefix.len()],
+            output: Vec::with_capacity(mtu + prefix.len()),
             remaining: 0,
             error: None,
         }
@@ -91,7 +116,12 @@ fn write_packet(file: &mut File, buf: &mut Vec<u8>) -> io::Result<()> {
 }
 
 pub struct Rx<'a>(&'a [u8]);
-pub struct Tx<'a>(&'a mut File, &'a mut Vec<u8>, &'a mut Option<io::Error>);
+pub struct Tx<'a> {
+    file: &'a mut File,
+    output: &'a mut Vec<u8>,
+    error: &'a mut Option<io::Error>,
+    prefix: &'static [u8],
+}
 
 impl phy::RxToken for Rx<'_> {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
@@ -100,9 +130,11 @@ impl phy::RxToken for Rx<'_> {
 }
 impl phy::TxToken for Tx<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        self.1.resize(len, 0);
-        let value = f(self.1);
-        *self.2 = write_packet(self.0, self.1).err();
+        // Keep the prefix in the pending buffer so EAGAIN retries the entire datagram.
+        self.output.extend_from_slice(self.prefix);
+        self.output.resize(self.prefix.len() + len, 0);
+        let value = f(&mut self.output[self.prefix.len()..]);
+        *self.error = write_packet(self.file, self.output).err();
         value
     }
 }
@@ -142,9 +174,16 @@ impl Device for Link {
             }
         };
         self.remaining -= 1;
+        // utun can also deliver IPv6. Only pass IPv4 frames to smoltcp.
+        let packet = self.input[..n].strip_prefix(self.prefix)?;
         Some((
-            Rx(&self.input[..n]),
-            Tx(&mut self.file, &mut self.output, &mut self.error),
+            Rx(packet),
+            Tx {
+                file: &mut self.file,
+                output: &mut self.output,
+                error: &mut self.error,
+                prefix: self.prefix,
+            },
         ))
     }
 
@@ -152,6 +191,11 @@ impl Device for Link {
         if self.blocked() || self.error.is_some() {
             return None;
         }
-        Some(Tx(&mut self.file, &mut self.output, &mut self.error))
+        Some(Tx {
+            file: &mut self.file,
+            output: &mut self.output,
+            error: &mut self.error,
+            prefix: self.prefix,
+        })
     }
 }

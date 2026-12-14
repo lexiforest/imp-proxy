@@ -860,6 +860,7 @@ pub struct TcpTxPolicy {
     pub(crate) sequential_id: bool,
     order: [u8; 4],
     nop_padding: bool,
+    aligned: bool,
 }
 
 impl TcpTxPolicy {
@@ -869,7 +870,14 @@ impl TcpTxPolicy {
         sequential_id: false,
         order: [2, 3, 4, 8],
         nop_padding: false,
+        aligned: false,
     };
+
+    /// Prefix window scale and timestamp options with NOPs for word alignment.
+    pub fn with_alignment(mut self) -> Self {
+        self.aligned = true;
+        self
+    }
 
     /// Order uses the option kind numbers for MSS, scale, SACK and timestamps.
     pub fn new(
@@ -890,6 +898,7 @@ impl TcpTxPolicy {
             sequential_id,
             order,
             nop_padding,
+            aligned: false,
         })
     }
 }
@@ -897,6 +906,10 @@ impl TcpTxPolicy {
 /// A high-level representation of a Transmission Control Protocol packet.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct Repr<'a> {
+    pub ece: bool,
+    pub cwr: bool,
+    /// IPv4 ECN codepoint, carried between the IP and TCP layers.
+    pub ip_ecn: u8,
     pub tx_policy: TcpTxPolicy,
     pub src_port: u16,
     pub dst_port: u16,
@@ -1029,11 +1042,22 @@ impl<'a> Repr<'a> {
             window_scale: window_scale,
             max_seg_size: max_seg_size,
             sack_permitted: sack_permitted,
+            ece: packet.ece(),
+            cwr: packet.cwr(),
+            ip_ecn: 0,
             tx_policy: TcpTxPolicy::DEFAULT,
             sack_ranges: sack_ranges,
             timestamp: timestamp,
             payload: packet.payload(),
         })
+    }
+
+    fn option_prefix_len(&self, kind: u8) -> usize {
+        match (self.tx_policy.aligned, kind) {
+            (true, 3) => 1,
+            (true, 8) => 2,
+            _ => 0,
+        }
     }
 
     /// Return the length of a header that will be emitted from this high-level representation.
@@ -1046,13 +1070,13 @@ impl<'a> Repr<'a> {
             length += 4
         }
         if self.window_scale.is_some() {
-            length += 3
+            length += 3 + self.option_prefix_len(3)
         }
         if self.sack_permitted {
             length += 2;
         }
         if self.timestamp.is_some() {
-            length += 10;
+            length += 10 + self.option_prefix_len(8);
         }
         let sack_range_len: usize = self
             .sack_ranges
@@ -1097,6 +1121,8 @@ impl<'a> Repr<'a> {
             Control::Fin => packet.set_fin(true),
             Control::Rst => packet.set_rst(true),
         }
+        packet.set_ece(self.ece);
+        packet.set_cwr(self.cwr);
         packet.set_ack(self.ack_number.is_some());
         {
             let mut options = packet.options_mut();
@@ -1123,7 +1149,9 @@ impl<'a> Repr<'a> {
                     _ => None,
                 };
                 if let Some(option) = option {
-                    options = option.emit(options);
+                    let (prefix, rest) = options.split_at_mut(self.option_prefix_len(kind));
+                    prefix.fill(1);
+                    options = option.emit(rest);
                 }
             }
             // NOP consumes one byte. EOL and all bytes after it must be zero.
@@ -1381,6 +1409,9 @@ mod test {
             control: Control::Syn,
             max_seg_size: None,
             sack_permitted: false,
+            ece: false,
+            cwr: false,
+            ip_ecn: 0,
             tx_policy: TcpTxPolicy::DEFAULT,
             sack_ranges: [None, None, None],
             timestamp: None,

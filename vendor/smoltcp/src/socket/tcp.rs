@@ -466,6 +466,10 @@ pub enum CongestionControl {
 #[derive(Debug, Clone, Copy)]
 pub struct HandshakeOptions {
     pub tx_policy: crate::wire::TcpTxPolicy,
+    /// Offer classic ECN on the first IPv4 SYN.
+    pub ecn: bool,
+    /// Choose a fresh clock offset for each active open.
+    pub randomize_timestamp: bool,
     /// Override the automatic local shift when the peer supports scaling.
     pub window_scale: Option<u8>,
     pub initial_cwnd_segments: Option<u8>,
@@ -485,6 +489,8 @@ impl Default for HandshakeOptions {
     fn default() -> Self {
         Self {
             tx_policy: crate::wire::TcpTxPolicy::DEFAULT,
+            ecn: false,
+            randomize_timestamp: false,
             window_scale: None,
             initial_cwnd_segments: None,
             initial_rto_ms: RTTE_INITIAL_RTO,
@@ -497,6 +503,15 @@ impl Default for HandshakeOptions {
     }
 }
 
+/// RFC 3168 state, independent for the two directions of a connection.
+#[derive(Default, Debug)]
+struct EcnState {
+    negotiated: bool,
+    echo: bool,
+    cwr_pending: bool,
+    reduced_until: Option<TcpSeqNumber>,
+}
+
 /// A Transmission Control Protocol socket.
 ///
 /// A TCP socket may passively listen for connections or actively connect to another endpoint.
@@ -506,6 +521,8 @@ impl Default for HandshakeOptions {
 #[derive(Debug)]
 pub struct Socket<'a> {
     handshake: HandshakeOptions,
+    ecn: EcnState,
+    timestamp_offset: u32,
     retries: u8,
     retry_exhausted: bool,
     state: State,
@@ -640,6 +657,8 @@ impl<'a> Socket<'a> {
 
         Socket {
             handshake,
+            ecn: EcnState::default(),
+            timestamp_offset: 0,
             retries: 0,
             retry_exhausted: false,
             state: State::Closed,
@@ -997,6 +1016,9 @@ impl<'a> Socket<'a> {
         };
         self.retries = 0;
         self.retry_exhausted = false;
+        self.ecn = EcnState::default();
+        self.timestamp_offset = 0;
+        self.last_remote_tsval = 0;
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
@@ -1154,6 +1176,9 @@ impl<'a> Socket<'a> {
         });
         self.set_state(State::SynSent);
 
+        if self.handshake.randomize_timestamp && self.tsval_generator.is_some() {
+            self.timestamp_offset = cx.rand().rand_u32();
+        }
         let seq = Self::random_seq_no(cx);
         self.local_seq_no = seq;
         self.remote_last_seq = seq;
@@ -1536,6 +1561,9 @@ impl<'a> Socket<'a> {
             window_scale: None,
             max_seg_size: None,
             sack_permitted: false,
+            ece: false,
+            cwr: false,
+            ip_ecn: 0,
             tx_policy: crate::wire::TcpTxPolicy::DEFAULT,
             sack_ranges: [None, None, None],
             timestamp: None,
@@ -1567,6 +1595,26 @@ impl<'a> Socket<'a> {
         (ip_reply_repr, reply_repr)
     }
 
+    fn timestamp_reply(&self, echo: u32) -> Option<TcpTimestampRepr> {
+        let tsval = self.tsval_generator?().wrapping_add(self.timestamp_offset);
+        Some(TcpTimestampRepr::new(tsval, echo))
+    }
+
+    fn offers_ecn(&self, ip: &IpRepr) -> bool {
+        self.handshake.ecn
+            && self.retries == 0
+            && match ip {
+                #[cfg(feature = "proto-ipv4")]
+                IpRepr::Ipv4(_) => true,
+                #[cfg(feature = "proto-ipv6")]
+                IpRepr::Ipv6(_) => false,
+            }
+            && !matches!(
+                self.congestion_controller,
+                congestion::AnyController::None(_)
+            )
+    }
+
     fn ack_reply(&mut self, ip_repr: &IpRepr, repr: &TcpRepr) -> (IpRepr, TcpRepr<'static>) {
         let (mut ip_reply_repr, mut reply_repr) = Self::reply(ip_repr, repr);
         reply_repr.tx_policy = self.handshake.tx_policy;
@@ -1580,7 +1628,8 @@ impl<'a> Socket<'a> {
         }
         reply_repr.timestamp = repr
             .timestamp
-            .and_then(|tcp_ts| tcp_ts.generate_reply(self.tsval_generator));
+            .and_then(|tcp_ts| self.timestamp_reply(tcp_ts.tsval));
+        reply_repr.ece = self.ecn.echo;
 
         // From RFC 793:
         // [...] an empty acknowledgment segment containing the current send-sequence number
@@ -2156,6 +2205,19 @@ impl<'a> Socket<'a> {
             }
         }
 
+        // Only act on ECN after the TCP sequence and state checks above.
+        if repr.control == TcpControl::Syn {
+            self.ecn.negotiated =
+                self.offers_ecn(ip_repr) && repr.ece && (repr.cwr == repr.ack_number.is_none());
+        } else if self.ecn.negotiated {
+            if repr.cwr {
+                self.ecn.echo = false;
+            }
+            if repr.ip_ecn == 3 && !repr.payload.is_empty() {
+                self.ecn.echo = true;
+            }
+        }
+
         // Update remote state.
         self.remote_last_ts = Some(cx.now());
 
@@ -2242,18 +2304,35 @@ impl<'a> Socket<'a> {
                     // Notify of fresh ACK
                     self.rtte.on_ack(cx.now(), ack_number);
                     let new_flight_size = self.flight_size().saturating_sub(ack_len);
-                    self.congestion_controller.inner_mut().on_ack(
-                        cx.now(),
-                        ack_len,
-                        new_flight_size,
-                        &self.rtte,
-                    );
+                    if self.ecn.negotiated && repr.ece && repr.control != TcpControl::Syn {
+                        // One reduction per flight, without treating a mark as loss.
+                        if ack_len > 0 && self.ecn.reduced_until.is_none_or(|end| ack_number > end)
+                        {
+                            let flight = self.flight_size();
+                            self.congestion_controller
+                                .inner_mut()
+                                .on_ecn(cx.now(), flight);
+                            self.ecn.reduced_until = self.rtte.max_seq_sent;
+                            self.ecn.cwr_pending = true;
+                        }
+                    } else {
+                        self.congestion_controller.inner_mut().on_ack(
+                            cx.now(),
+                            ack_len,
+                            new_flight_size,
+                            &self.rtte,
+                        );
+                    }
                 }
             };
 
             // We've processed everything in the incoming segment, so advance the local
             // sequence number past it.
             if ack_number > self.local_seq_no {
+                // Retire the boundary before a long-lived flow wraps its sequence space.
+                if self.ecn.reduced_until.is_some_and(|end| ack_number >= end) {
+                    self.ecn.reduced_until = None;
+                }
                 self.retries = 0;
             }
             self.local_seq_no = ack_number;
@@ -2608,11 +2687,22 @@ impl<'a> Socket<'a> {
 
                 // Inform the congestion controller that we're doing a fast retransmit and should enter the fast recovery state
                 let in_flight = self.flight_size();
-                self.congestion_controller
-                    .inner_mut()
-                    .on_loss(cx.now(), in_flight);
+                if self
+                    .ecn
+                    .reduced_until
+                    .is_none_or(|end| self.local_seq_no >= end)
+                {
+                    self.congestion_controller
+                        .inner_mut()
+                        .on_loss(cx.now(), in_flight);
+                }
 
                 self.pending_fast_retransmit = true;
+            }
+
+            if self.ecn.negotiated {
+                self.ecn.reduced_until = self.rtte.max_seq_sent;
+                self.ecn.cwr_pending = true;
             }
 
             // Clear the `should_retransmit` state. If we can't retransmit right
@@ -2679,12 +2769,12 @@ impl<'a> Socket<'a> {
             window_scale: None,
             max_seg_size: None,
             sack_permitted: false,
+            ece: false,
+            cwr: false,
+            ip_ecn: 0,
             tx_policy: self.handshake.tx_policy,
             sack_ranges: [None, None, None],
-            timestamp: TcpTimestampRepr::generate_reply_with_tsval(
-                self.tsval_generator,
-                self.last_remote_tsval,
-            ),
+            timestamp: self.timestamp_reply(self.last_remote_tsval),
             payload: &[],
         };
 
@@ -2721,12 +2811,15 @@ impl<'a> Socket<'a> {
                 }
                 if self.state == State::SynSent {
                     repr.ack_number = None;
+                    repr.ece = self.offers_ecn(&ip_repr);
+                    repr.cwr = repr.ece;
                     repr.window_scale = self
                         .handshake
                         .window_scaling
                         .then_some(self.remote_win_shift);
                     repr.sack_permitted = self.handshake.sack;
                 } else {
+                    repr.ece = self.ecn.negotiated;
                     repr.sack_permitted = self.remote_has_sack;
                     repr.window_scale = self.remote_win_scale.map(|_| self.remote_win_shift);
                 }
@@ -2901,6 +2994,23 @@ impl<'a> Socket<'a> {
             repr.max_seg_size = Some(max_segment_size.min(usize::from(cap)) as u16);
         }
 
+        if self.ecn.negotiated && !matches!(repr.control, TcpControl::Syn | TcpControl::Rst) {
+            repr.ece = self.ecn.echo;
+            // ECT(0) and CWR are only valid on new data. The RTT estimator
+            // retains the high-water mark across fast retransmits and RTO.
+            if !repr.payload.is_empty()
+                && !is_keep_alive
+                && !is_zero_window_probe
+                && self
+                    .rtte
+                    .max_seq_sent
+                    .is_none_or(|end| repr.seq_number >= end)
+            {
+                repr.ip_ecn = 2;
+                repr.cwr = self.ecn.cwr_pending;
+            }
+        }
+
         // Actually send the packet. If this succeeds, it means the packet is in
         // the device buffer, and its transmission is imminent. If not, we might have
         // a number of problems, e.g. we need neighbor discovery.
@@ -2910,6 +3020,9 @@ impl<'a> Socket<'a> {
         // for sure will not be successfully transmitted.
         ip_repr.set_payload_len(repr.buffer_len());
         emit(cx, packet_meta, (ip_repr, repr))?;
+        if repr.cwr {
+            self.ecn.cwr_pending = false;
+        }
 
         // We've sent something, whether useful data or a keep-alive packet, so rewind
         // the keep-alive timer.
@@ -3120,6 +3233,9 @@ mod test {
         window_scale: None,
         max_seg_size: None,
         sack_permitted: false,
+        ece: false,
+        cwr: false,
+        ip_ecn: 0,
         tx_policy: crate::wire::TcpTxPolicy::DEFAULT,
         sack_ranges: [None, None, None],
         timestamp: None,
@@ -3142,6 +3258,9 @@ mod test {
         window_scale: None,
         max_seg_size: None,
         sack_permitted: false,
+        ece: false,
+        cwr: false,
+        ip_ecn: 0,
         tx_policy: crate::wire::TcpTxPolicy::DEFAULT,
         sack_ranges: [None, None, None],
         timestamp: None,
@@ -4016,6 +4135,108 @@ mod test {
             }
         );
         assert_eq!(s.tuple, Some(TUPLE));
+    }
+
+    #[test]
+    #[cfg(all(
+        feature = "proto-ipv4",
+        feature = "socket-tcp-cubic",
+        feature = "socket-tcp-reno"
+    ))]
+    fn classic_ecn_feedback_and_fallback() {
+        for algo in [CongestionControl::Cubic, CongestionControl::Reno] {
+            for accepted in [true, false] {
+                let mut s = socket();
+                s.set_congestion_control(algo);
+                s.handshake.ecn = true;
+                s.local_seq_no = LOCAL_SEQ;
+                s.socket
+                    .connect(&mut s.cx, REMOTE_END, LOCAL_END.port)
+                    .unwrap();
+                recv!(
+                    s,
+                    [TcpRepr {
+                        control: TcpControl::Syn,
+                        seq_number: LOCAL_SEQ,
+                        ack_number: None,
+                        max_seg_size: Some(BASE_MSS),
+                        window_scale: Some(0),
+                        sack_permitted: true,
+                        ece: true,
+                        cwr: true,
+                        ..RECV_TEMPL
+                    }]
+                );
+                let peer = TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    window_len: 65535,
+                    ..SEND_TEMPL
+                };
+                send!(
+                    s,
+                    TcpRepr {
+                        control: TcpControl::Syn,
+                        seq_number: REMOTE_SEQ,
+                        max_seg_size: Some(1000),
+                        ece: accepted,
+                        ..peer
+                    }
+                );
+                let data = TcpRepr {
+                    seq_number: LOCAL_SEQ + 1,
+                    ack_number: Some(REMOTE_SEQ + 1),
+                    ip_ecn: if accepted { 2 } else { 0 },
+                    payload: b"abc",
+                    ..RECV_TEMPL
+                };
+                let initial = s.cwnd_remaining();
+                s.send_slice(b"abc").unwrap();
+                recv!(s, [data]);
+                send!(
+                    s,
+                    TcpRepr {
+                        ack_number: Some(LOCAL_SEQ + 4),
+                        ece: true,
+                        ip_ecn: 3,
+                        payload: b"x",
+                        ..peer
+                    }
+                );
+                assert_eq!(s.cwnd_remaining() < initial, accepted);
+                s.send_slice(b"abc").unwrap();
+                recv!(
+                    s,
+                    [TcpRepr {
+                        seq_number: LOCAL_SEQ + 4,
+                        ack_number: Some(REMOTE_SEQ + 2),
+                        window_len: 63,
+                        ece: accepted,
+                        cwr: accepted,
+                        ..data
+                    }]
+                );
+                send!(
+                    s,
+                    TcpRepr {
+                        seq_number: REMOTE_SEQ + 2,
+                        ack_number: Some(LOCAL_SEQ + 7),
+                        cwr: true,
+                        payload: b"y",
+                        ..peer
+                    }
+                );
+                s.send_slice(b"abc").unwrap();
+                let last = TcpRepr {
+                    seq_number: LOCAL_SEQ + 7,
+                    ack_number: Some(REMOTE_SEQ + 3),
+                    window_len: 62,
+                    ..data
+                };
+                recv!(s, [last]);
+                recv!(s, time 2000, [TcpRepr { ip_ecn: 0, ..last }]);
+            }
+        }
     }
 
     #[test]

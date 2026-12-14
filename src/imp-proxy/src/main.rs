@@ -20,7 +20,7 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 #[derive(Parser)]
 #[command(
     version,
-    about = "SOCKS5 CONNECT server over imp-tcp (Linux TUN, IPv4)"
+    about = "SOCKS5 CONNECT server over imp-tcp (Linux TUN or macOS utun, IPv4)"
 )]
 struct Args {
     /// JSON configuration file.
@@ -42,6 +42,7 @@ struct User {
 #[serde(deny_unknown_fields)]
 struct Config {
     tun: String,
+    tun_host: Option<Ipv4Addr>,
     source: Ipv4Addr,
     mtu: u16,
     listen: SocketAddr,
@@ -66,17 +67,13 @@ impl Config {
         if self.users.is_empty() && !self.listen.ip().is_loopback() {
             return Err("non-loopback listeners require authenticated users".into());
         }
-        if self.tun.is_empty()
-            || self.tun.len() >= 16
-            || self.tun.contains(['\0', '/', '%'])
-            || self.source.is_unspecified()
-            || self.source.is_multicast()
-            || self.source.is_broadcast()
-            || !(576..=9000).contains(&self.mtu)
-            || !(1..=32768).contains(&self.max_connections)
-        {
-            return Err("invalid tun, source, mtu or max_connections".into());
-        }
+        Stack::validate_config(
+            &self.tun,
+            self.source,
+            self.mtu,
+            self.max_connections,
+            self.tun_host,
+        )?;
         for (name, opts) in &self.profiles {
             opts.validate()
                 .map_err(|err| format!("invalid profile {name:?} - {err}"))?;
@@ -222,11 +219,12 @@ async fn main() -> Result<(), Error> {
     }
     let permits = Arc::new(Semaphore::new(config.max_connections));
     let service = Arc::new(Service {
-        stack: Stack::open(
+        stack: Stack::open_with_host(
             &config.tun,
             config.source,
             config.mtu,
             config.max_connections,
+            config.tun_host,
         )?,
         accounts,
         anonymous: config.profiles.get("default").copied().unwrap_or_default(),
@@ -236,7 +234,7 @@ async fn main() -> Result<(), Error> {
     eprintln!(
         "SOCKS5 listening on {} via {}",
         listener.local_addr()?,
-        config.tun
+        service.stack.interface_name()
     );
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
@@ -278,7 +276,7 @@ mod tests {
     fn validate_profiles_before_opening_the_tun() {
         let mut config: Config = serde_json::from_str(
             r#"{
-            "tun":"tun0","source":"192.0.2.2","mtu":1500,
+            "tun":"utun","source":"192.0.2.2","mtu":1500,
             "listen":"127.0.0.1:1080","max_connections":16,
             "profiles":{"custom":{"dont_fragment":false,"ip_id":"sequential",
                 "option_order":[3,2,4,8],"option_padding":"nop","window_scale":0,
@@ -300,7 +298,7 @@ mod tests {
     fn require_auth_outside_loopback() {
         let mut config: Config = serde_json::from_str(
             r#"{
-            "tun":"tun0","source":"192.0.2.2","mtu":1500,
+            "tun":"utun","source":"192.0.2.2","mtu":1500,
             "listen":"0.0.0.0:1080","max_connections":16
         }"#,
         )

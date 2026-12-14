@@ -1,10 +1,10 @@
 # imp-tcp and imp-proxy
 
-`imp-tcp` is a Linux userspace TCP client library built on smoltcp 0.14.0.
-It creates outbound IPv4 connections over a layer-3 TUN interface. Rust
+`imp-tcp` is a userspace TCP client library built on smoltcp 0.14.0.
+It creates outbound IPv4 connections over Linux TUN or macOS utun. Rust
 applications import `imptcp`. C applications link `libimptcp` directly.
 
-`imp-proxy` uses Linux TCP for the listener, fast-socks5 for negotiation
+`imp-proxy` uses the OS TCP stack for the listener, fast-socks5 for negotiation
 and authentication, and imp-tcp for every outbound connection. It supports
 SOCKS5 CONNECT to IPv4 addresses and hostnames. DNS uses the host resolver.
 BIND, UDP ASSOCIATE, HTTP/3 and IPv6 destinations are outside this TCP path.
@@ -19,7 +19,7 @@ upstream tests run separately from the two workspace members.
 
 ## Build
 
-Use Rust 1.94 or newer on Linux. From the workspace root:
+Use Rust 1.94 or newer on Linux or macOS. Build from the workspace root.
 
 ```sh
 cargo build --release --locked -p imp-tcp --no-default-features
@@ -27,14 +27,153 @@ cargo build --release --locked -p imp-proxy
 ```
 
 Tokio is enabled by default in `imp-tcp`. The first command opts out for
-the standalone C libraries in `target/release/libimptcp.{a,so}`. The proxy
+the standalone C libraries in `target/release` (`.a` and `.so` on Linux,
+`.a` and `.dylib` on macOS). The proxy
 uses the default Tokio adapter and adds JSON profile support.
+
+## Native macOS
+
+Build as your normal user. The [utun backend](src/imp-tcp/src/device/macos.rs)
+needs administrator privileges to create and configure a point-to-point
+interface. The [local smoke test](tests/macos.py) runs a temporary HTTP
+server and invokes only the compiled client with sudo. It checks the
+source address, request, response and interface cleanup.
+
+```sh
+cargo build --locked --release -p imp-tcp --example http_client
+sudo -v
+python3 tests/macos.py
+```
+
+The default `IMP_TUN=utun` requests a free unit. An explicit name such
+as `utun20` requests that unit and fails if it is in use. Each stack
+owns a new interface until the last stack and stream handles close.
+The HTTP example and proxy report the assigned name on stderr. Rust
+callers can use `Stack::interface_name()`.
+
+| Client environment | Proxy JSON | Default | Purpose |
+| --- | --- | --- | --- |
+| `IMP_TUN` | `tun` | `utun` | Kernel-selected unit |
+| `IMP_TUN_HOST` | `tun_host` | `192.0.2.1` | macOS end of the tunnel |
+| `IMP_SOURCE` | `source` | `192.0.2.2` | smoltcp end of the tunnel |
+| `IMP_MTU` | `mtu` | `1500` | IP packet size excluding the four-byte utun prefix |
+
+Use unused addresses. The backend calls `/sbin/ifconfig` only on the
+new interface. The point-to-point configuration adds a host route for
+the stack address. It leaves the default route, IP forwarding and PF
+rules unchanged. The sample addresses are for local testing and require
+source NAT to access the public internet.
+
+### Internet access on macOS
+
+With the default stack address, use the [network helper](scripts/macos-network.sh)
+once per boot. It enables **system-wide IPv4 forwarding** and acquires a
+PF enable reference. Its NAT rules apply only to IPv4 TCP from
+`192.0.2.2` on the default interface and the interface macOS routes
+`example.com` through. It leaves the existing routes and filter rules in
+place. Forwarding can affect traffic outside the stack, so turn it off
+when finished on networks where this Mac should not act as a router.
+
+```sh
+sudo ./scripts/macos-network.sh up
+sudo ./scripts/macos-network.sh status
+sudo ./target/release/examples/http_client 'https://example.com/'
+```
+
+Run `sudo ./scripts/macos-network.sh down` to remove the helper's NAT
+rules, release its PF reference and restore forwarding if the helper
+enabled it. After changing VPNs or network interfaces, run `down` then
+`up` to refresh the interface selection. No boot service is installed.
+The helper uses the existing macOS NAT anchor and does not reload
+`/etc/pf.conf`. A different stack address requires matching NAT or
+a routed return path.
+
+### SOCKS5 on macOS
+
+For SOCKS5, set `IMP_PASSWORD` in your environment and use the loopback
+[macOS example](proxy.macos.example.json). Build the proxy as above.
+
+```sh
+target/release/imp-proxy -c proxy.macos.example.json --check
+sudo --preserve-env=IMP_PASSWORD ./target/release/imp-proxy -c proxy.macos.example.json
+```
+
+The network helper leaves SOCKS5 destination restrictions intact.
+Some VPN resolvers return synthetic addresses in the benchmark block
+`198.18.0.0/15`, which the proxy denies by default. The direct HTTP
+example is independent of the proxy.
+
+The proxy runs with the launching user's privileges for its lifetime.
+Reserve this setup for local development. Use separate endpoint pairs
+for simultaneous stacks. The C function `imp_stack_open` accepts
+`"utun"` and uses the default host endpoint. Rust callers can override
+the host endpoint with `Stack::open_with_host`.
+
+## Minimal HTTP and HTTPS client
+
+[examples/http_client.rs](examples/http_client.rs) sends a single HTTP/1.1
+GET through `imptcp::Stack`. On macOS it uses the
+[measured macOS handshake](CONFIG.md#measured-macos-preset) automatically.
+On Linux it uses `Options::default()`. Set `IMP_TCP_PROFILE=macos` or
+`IMP_TCP_PROFILE=default` to override this choice on either system.
+For example, `sudo IMP_TCP_PROFILE=default ./target/release/examples/http_client 'https://example.com/'`
+selects the library defaults on macOS.
+
+The client sends an `imp-tcp/<version>` User-Agent with the build platform.
+The selected TCP profile does not change that header.
+The client resolves the first
+IPv4 address with the host resolver. Only response body bytes go to stdout.
+The HTTP status, headers, trailers and diagnostics go to stderr. Pass
+one complete URL. The default port is 80 for HTTP and 443
+for HTTPS. Quote URLs containing shell characters such as `&`.
+
+On Linux with a TUN configured for external routing, try
+
+```sh
+cargo run --locked -p imp-tcp --example http_client -- 'https://example.com/?a=1&b=2' > page.html
+```
+
+HTTPS wraps the same stream in TLS with certificate and hostname verification.
+The example uses the bundled WebPKI roots by default. Set `SSL_CERT_FILE`
+to a PEM CA bundle to replace them for a private server. The client
+removes HTTP chunk framing and streams the body without adding a newline.
+It does not follow redirects or decompress content encodings.
+
+To check what an external server receives, ProxyDetect's
+[passive JSON endpoint](https://proxydetect.live/integration.html) accepts
+a single GET without a browser session. It receives your public IP and
+connection metadata. On macOS with forwarding configured, run
+
+```sh
+sudo ./target/release/examples/http_client 'https://engine.proxydetect.live/nojs?json=1' |
+  jq '.tests.tcpip_fp.info | {error, tcpIpHighestOs, userAgentOs, fp}'
+```
+
+Compare the raw `fp` fields against the [local SYN](CONFIG.md#measured-macos-preset).
+If an intermediary terminates TCP, the server sees the intermediary's SYN.
+The overall proxy verdict also considers other signals.
+
+After [configuring the Linux TUN](#provision-a-server), leave it free for the
+client. Start a local HTTP server in one terminal and run the example in
+another from the workspace root.
+
+```sh
+python3 -m http.server 8080 --bind 192.0.2.1 --directory examples
+```
+
+```sh
+cargo run --locked -p imp-tcp --example http_client -- http://192.0.2.1:8080/http_client.rs
+```
+
+Override the Linux defaults `IMP_TUN=imp0`, `IMP_SOURCE=192.0.2.2` and `IMP_MTU=1500`
+to match your interface.
 
 ## Run a local test
 
 The Docker test runs entirely in a new network namespace with no external
-network. It creates its own TUN, configures a Linux echo server, builds both
-C clients, and exercises the proxy with simultaneous users.
+network. It creates its own TUN, runs the Rust example over HTTP and HTTPS,
+checks rejection of untrusted and mismatched certificates, runs both C
+clients, and exercises the proxy with simultaneous users.
 
 ```sh
 docker build -f tests/Dockerfile -t imp-tcp-test .
@@ -51,7 +190,7 @@ fixture to /etc/hosts.
 
 ## Provision a server
 
-The administrator owns routing and firewall decisions. Give each stack a
+On Linux the administrator owns routing and firewall decisions. Give each stack a
 dedicated persistent TUN and an unused source address. For a local test on
 an unused 192.0.2.0/30 subnet, run the following as the service user with
 sudo access:
@@ -133,8 +272,9 @@ cmake --install target/imp-tcp-cmake --prefix "$PWD/target/install"
 For a source build use `add_subdirectory(path/to/src/imp-tcp imp-tcp-build)`
 and link `ImpTcp::static` or `ImpTcp::shared`. See the
 [header](src/imp-tcp/include/imp_tcp.h) and [C example](tests/client.c).
-Use `imp_default_profile()` and `imp_connect_profile` to access the
-[full profile](CONFIG.md#interfaces-and-infrastructure).
+Use `imp_connect_macos` for the measured macOS preset. Use
+`imp_default_profile()` and `imp_connect_profile` for the
+[customizable C profile](CONFIG.md#interfaces-and-infrastructure).
 The original `imp_connect` uses the default handshake. To customize it,
 initialize `ImpHandshakeOptions` with `imp_default_handshake_options()`,
 set the desired fields and call `imp_connect_with_handshake`. C uses zero
@@ -158,6 +298,7 @@ unchanged.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+cargo test --locked -p imp-tcp --example http_client
 cargo test -p imp-tcp --locked --no-default-features
 cargo test --manifest-path vendor/smoltcp/Cargo.toml --locked --lib --features socket-tcp-cubic,socket-tcp-reno --target-dir target/smoltcp-tests
 cargo install cbindgen --version 0.29.4 --locked --root target/tools

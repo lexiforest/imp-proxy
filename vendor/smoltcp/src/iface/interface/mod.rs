@@ -1299,7 +1299,7 @@ impl InterfaceInner {
                 } else {
                     0
                 };
-                Some((policy, id))
+                Some((policy, id, tcp.ip_ecn))
             }
             _ => None,
         };
@@ -1308,10 +1308,11 @@ impl InterfaceInner {
         let emit_ip = |repr: &IpRepr, tx_buffer: &mut [u8]| {
             repr.emit(&mut *tx_buffer, &self.caps.checksum);
             #[cfg(all(feature = "proto-ipv4", feature = "socket-tcp"))]
-            if let Some((policy, id)) = tcp_ipv4
-                && (policy.dscp != 0 || !policy.dont_fragment || policy.sequential_id)
+            if let Some((policy, id, ecn)) = tcp_ipv4
+                && (ecn != 0 || policy.dscp != 0 || !policy.dont_fragment || policy.sequential_id)
             {
                 let mut ip = Ipv4Packet::new_unchecked(&mut *tx_buffer);
+                ip.set_ecn(ecn);
                 ip.set_dscp(policy.dscp);
                 ip.set_dont_frag(policy.dont_fragment);
                 ip.set_ident(id);
